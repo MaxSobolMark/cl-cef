@@ -208,6 +208,13 @@ void cl_cef_view_insert_text(int id, const char* text);
 void cl_cef_view_execute_javascript(int id, const char* code);
 
 /*
+ * Copy SIZE bytes into shared memory and send them to the page on channel NAME.
+ * The renderer calls window.clCefBytes(name, arrayBuffer). Returns 1 when the
+ * message was sent. NAME is a short ASCII channel, not a URL.
+ */
+int cl_cef_view_post_bytes(int id, const char* name, const void* bytes, size_t size);
+
+/*
  * Evaluate CODE and return a malloc'd JSON encoding of the result.
  * *SUCCESS is 1 when evaluation succeeded. Must not be called on the UI thread.
  * Caller frees the string with cl_cef_string_free.
