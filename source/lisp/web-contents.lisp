@@ -145,6 +145,31 @@ Must be called off the CEF UI thread. USER-GESTURE is ignored."
         (when json
           (cl-json:decode-json-from-string json))))))
 
+(export-always 'capture-screenshot)
+(defmethod capture-screenshot ((web-contents web-contents)
+                               &key beyond-viewport-p
+                                    (max-width 480)
+                                    (max-height 4096)
+                                    (quality 60))
+  "Return JPEG bytes of the page, or NIL.
+BEYOND-VIEWPORT-P paints the whole document offscreen, scaled to fit
+MAX-WIDTH and MAX-HEIGHT. The live view is not resized. Otherwise the image
+is the visible page. Must be called off the CEF UI thread. An older libcl-cef
+without the capture entry point returns NIL."
+  (when (and *library-loaded-p*
+             (cffi:foreign-symbol-pointer "cl_cef_view_capture_screenshot"))
+    (cffi:with-foreign-objects ((success :int) (size :unsigned-long))
+      (setf (cffi:mem-ref success :int) 0
+            (cffi:mem-ref size :unsigned-long) 0)
+      (let ((pointer (cl-cef-view-capture-screenshot (id web-contents)
+                                                     (flag beyond-viewport-p)
+                                                     max-width
+                                                     max-height
+                                                     quality
+                                                     size
+                                                     success)))
+        (take-bytes pointer (cffi:mem-ref size :unsigned-long))))))
+
 (export-always 'insert-css)
 (defmethod insert-css ((web-contents web-contents) css)
   "Insert CSS and reapply it after each navigation. Return an identifier."

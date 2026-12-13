@@ -221,6 +221,20 @@ int cl_cef_view_post_bytes(int id, const char* name, const void* bytes, size_t s
  */
 char* cl_cef_view_execute_javascript_sync(int id, const char* code, int* success);
 
+/*
+ * JPEG of the page. BEYOND_VIEWPORT 0 is the visible frame. Non-zero is the
+ * whole document, scaled to fit MAX_WIDTH and MAX_HEIGHT. QUALITY is 1-100.
+ * Returns malloc'd bytes. *SIZE is the byte count. *SUCCESS is 1 on success.
+ * Must not be called on the UI thread. Caller frees with cl_cef_string_free.
+ */
+void* cl_cef_view_capture_screenshot(int id,
+                                     int beyond_viewport,
+                                     int max_width,
+                                     int max_height,
+                                     int quality,
+                                     size_t* size,
+                                     int* success);
+
 /* Returns a malloc'd identifier. CSS is reapplied after each navigation. */
 char* cl_cef_view_insert_css(int id, const char* css);
 void cl_cef_view_remove_inserted_css(int id, const char* key);

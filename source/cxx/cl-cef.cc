@@ -158,6 +158,9 @@ struct UserScript {
 struct JsWaiter {
   bool done = false;
   bool success = false;
+  // When set, json is the DevTools result dictionary. Otherwise it is the
+  // JavaScript value inside a Runtime.evaluate result.
+  bool raw = false;
   std::string json = "null";
   std::mutex mu;
   std::condition_variable cv;
@@ -208,8 +211,17 @@ class DevToolsObserver : public CefDevToolsMessageObserver {
       waiter = found->second;
       waiters_.erase(found);
     }
-    std::string json = "null";
-    bool ok = success && Decode(result, result_size, json);
+    std::string json;
+    bool ok = false;
+    if (waiter->raw) {
+      if (success && result && result_size > 0) {
+        json.assign(static_cast<const char*>(result), result_size);
+        ok = true;
+      }
+    } else {
+      json = "null";
+      ok = success && Decode(result, result_size, json);
+    }
     {
       std::lock_guard<std::mutex> lock(waiter->mu);
       waiter->done = true;
@@ -3019,6 +3031,119 @@ void ReapHelpers() {
 #endif
 }
 
+double DictNumber(CefRefPtr<CefDictionaryValue> dict, const char* key) {
+  if (!dict || !dict->HasKey(key))
+    return 0;
+  switch (dict->GetType(key)) {
+    case VTYPE_DOUBLE:
+      return dict->GetDouble(key);
+    case VTYPE_INT:
+      return static_cast<double>(dict->GetInt(key));
+    default:
+      return 0;
+  }
+}
+
+bool ContentSize(const std::string& json, double* width, double* height) {
+  CefRefPtr<CefValue> root = CefParseJSON(json, JSON_PARSER_RFC);
+  if (!root || root->GetType() != VTYPE_DICTIONARY)
+    return false;
+  CefRefPtr<CefDictionaryValue> dict = root->GetDictionary();
+  const char* keys[] = {"cssContentSize", "contentSize"};
+  for (const char* key : keys) {
+    if (!dict->HasKey(key) || dict->GetType(key) != VTYPE_DICTIONARY)
+      continue;
+    CefRefPtr<CefDictionaryValue> rect = dict->GetDictionary(key);
+    double w = DictNumber(rect, "width");
+    double h = DictNumber(rect, "height");
+    if (w > 1.0 && h > 1.0) {
+      *width = w;
+      *height = h;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Pull a JSON string field without building a value tree. Screenshot payloads
+// are a base64 blob, and parsing that as a dictionary copies it again.
+std::string JsonStringField(const std::string& json, const char* key) {
+  std::string pattern = std::string("\"") + key + "\":\"";
+  size_t start = json.find(pattern);
+  if (start == std::string::npos)
+    return {};
+  start += pattern.size();
+  std::string out;
+  out.reserve(json.size() > start ? json.size() - start : 0);
+  for (size_t i = start; i < json.size(); ++i) {
+    char character = json[i];
+    if (character == '\\') {
+      if (++i >= json.size())
+        break;
+      char next = json[i];
+      if (next == 'n')
+        out += '\n';
+      else if (next == 'r')
+        out += '\r';
+      else if (next == 't')
+        out += '\t';
+      else
+        out += next;
+    } else if (character == '"') {
+      return out;
+    } else {
+      out += character;
+    }
+  }
+  return {};
+}
+
+std::string DevToolsCall(const std::shared_ptr<ViewRecord>& record,
+                         const std::string& method,
+                         const std::function<CefRefPtr<CefDictionaryValue>()>& make_params,
+                         bool* ok) {
+  if (ok)
+    *ok = false;
+  if (!record || CefCurrentlyOn(TID_UI))
+    return {};
+  auto waiter = std::make_shared<JsWaiter>();
+  waiter->raw = true;
+  CefRefPtr<DevToolsObserver> observer;
+  int message_id = CallUI([&]() {
+    if (record->destroying || !record->browser)
+      return 0;
+    CefRefPtr<CefBrowserHost> host = record->browser->GetHost();
+    if (!host)
+      return 0;
+    if (!record->devtools_observer) {
+      record->devtools_observer = new DevToolsObserver();
+      record->devtools_registration =
+          host->AddDevToolsMessageObserver(record->devtools_observer);
+    }
+    observer = record->devtools_observer;
+    int assigned = ++record->devtools_message_id;
+    observer->Expect(assigned, waiter);
+    CefRefPtr<CefDictionaryValue> params = make_params ? make_params() : nullptr;
+    host->ExecuteDevToolsMethod(assigned, method, params);
+    return assigned;
+  });
+  if (message_id <= 0)
+    return {};
+  bool completed = false;
+  {
+    std::unique_lock<std::mutex> lock(waiter->mu);
+    completed = waiter->cv.wait_for(lock, std::chrono::seconds(30),
+                                    [&]() { return waiter->done; });
+  }
+  if (!completed && observer)
+    observer->Cancel(message_id);
+  if (!waiter->success)
+    return {};
+  if (ok)
+    *ok = true;
+  return waiter->json;
+}
+
 }  // namespace
 
 extern "C" {
@@ -4728,6 +4853,108 @@ char* cl_cef_view_execute_javascript_sync(int id, const char* code, int* success
   if (success)
     *success = waiter->success ? 1 : 0;
   return waiter->success ? Dup(waiter->json) : nullptr;
+}
+
+void* cl_cef_view_capture_screenshot(int id,
+                                     int beyond_viewport,
+                                     int max_width,
+                                     int max_height,
+                                     int quality,
+                                     size_t* size,
+                                     int* success) {
+  if (size)
+    *size = 0;
+  if (success)
+    *success = 0;
+  if (CefCurrentlyOn(TID_UI))
+    return nullptr;
+  auto record = FindView(id);
+  if (!record)
+    return nullptr;
+  if (quality < 1)
+    quality = 60;
+  if (quality > 100)
+    quality = 100;
+  if (max_width < 1)
+    max_width = 480;
+  if (max_height < 1)
+    max_height = 4096;
+
+  auto visible_params = [quality]() {
+    CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+    params->SetString("format", "jpeg");
+    params->SetInt("quality", quality);
+    params->SetBool("optimizeForSpeed", true);
+    params->SetBool("fromSurface", true);
+    return params;
+  };
+  if (beyond_viewport) {
+    // Paint the document into an offscreen canvas. captureScreenshot resizes
+    // the live view to do this, so it is not used here.
+    CefRefPtr<CefBrowser> browser = record->browser;
+    if (!browser && record->widget)
+      browser = record->widget->GetBrowser();
+    if (!browser || !browser->GetHost())
+      return nullptr;
+    struct PreviewWaiter {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      std::string bytes;
+    } waiter;
+    auto on_preview = [](const void* jpeg, size_t jpeg_size, void* user) {
+      auto* waiting = static_cast<PreviewWaiter*>(user);
+      std::lock_guard<std::mutex> lock(waiting->mu);
+      if (jpeg && jpeg_size >= 3)
+        waiting->bytes.assign(static_cast<const char*>(jpeg), jpeg_size);
+      waiting->done = true;
+      waiting->cv.notify_one();
+    };
+    browser->GetHost()->CaptureDocumentPreview(max_width, max_height, quality,
+                                               on_preview, &waiter);
+    {
+      std::unique_lock<std::mutex> lock(waiter.mu);
+      waiter.cv.wait_for(lock, std::chrono::seconds(30),
+                         [&]() { return waiter.done; });
+    }
+    if (waiter.bytes.size() < 3)
+      return nullptr;
+    void* copy = std::malloc(waiter.bytes.size());
+    if (!copy)
+      return nullptr;
+    std::memcpy(copy, waiter.bytes.data(), waiter.bytes.size());
+    if (size)
+      *size = waiter.bytes.size();
+    if (success)
+      *success = 1;
+    return copy;
+  }
+
+  bool shot_ok = false;
+  std::string shot = DevToolsCall(record, "Page.captureScreenshot", visible_params, &shot_ok);
+  if (!shot_ok)
+    return nullptr;
+  std::string encoded = JsonStringField(shot, "data");
+  if (encoded.empty())
+    return nullptr;
+  CefRefPtr<CefBinaryValue> binary = CefBase64Decode(encoded);
+  if (!binary)
+    return nullptr;
+  size_t bytes = binary->GetSize();
+  if (bytes < 3)
+    return nullptr;
+  void* copy = std::malloc(bytes);
+  if (!copy)
+    return nullptr;
+  if (binary->GetData(copy, bytes, 0) != bytes) {
+    std::free(copy);
+    return nullptr;
+  }
+  if (size)
+    *size = bytes;
+  if (success)
+    *success = 1;
+  return copy;
 }
 
 char* cl_cef_view_insert_css(int id, const char* css) {

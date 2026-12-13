@@ -367,6 +367,15 @@
   (code :string)
   (success :pointer))
 
+(defcef "cl_cef_view_capture_screenshot" :pointer
+  (id :int)
+  (beyond-viewport :int)
+  (max-width :int)
+  (max-height :int)
+  (quality :int)
+  (size :pointer)
+  (success :pointer))
+
 (defcef "cl_cef_view_insert_css" :pointer
   (id :int)
   (css :string))
@@ -435,6 +444,22 @@
   "Copy a bridge-owned C string and free it. NIL when POINTER is NULL."
   (when (and pointer (not (cffi:null-pointer-p pointer)))
     (unwind-protect (cffi:foreign-string-to-lisp pointer)
+      (cl-cef-string-free pointer))))
+
+(defun take-bytes (pointer size)
+  "Copy SIZE bytes from a bridge-owned buffer and free it.
+NIL when POINTER is NULL or SIZE is zero."
+  (when (and pointer (not (cffi:null-pointer-p pointer)))
+    (unwind-protect
+         (when (plusp size)
+           (let ((octets (make-array size :element-type '(unsigned-byte 8))))
+             (cffi:with-pointer-to-vector-data (destination octets)
+               (cffi:foreign-funcall "memcpy"
+                                     :pointer destination
+                                     :pointer pointer
+                                     :size size
+                                     :pointer))
+             octets))
       (cl-cef-string-free pointer))))
 
 (defun bounds-alist (caller id)
