@@ -103,20 +103,34 @@ inline std::vector<cl_cef_scheme_spec> cl_cef_parse_schemes(const char* spec) {
   return schemes;
 }
 
+inline int cl_cef_scheme_options(const std::string& name,
+                                const std::vector<cl_cef_scheme_spec>& listed,
+                                int fallback) {
+  for (const auto& scheme : listed) {
+    if (scheme.name == name)
+      return fallback | scheme.options;
+  }
+  return fallback;
+}
+
 inline void cl_cef_register_schemes(CefRawPtr<CefSchemeRegistrar> registrar) {
   if (!registrar)
     return;
   // These names are fixed before any process starts. Registering them later,
   // or only in the browser process, leaves the network process returning
-  // ERR_UNKNOWN_URL_SCHEME.
+  // ERR_UNKNOWN_URL_SCHEME. Bits from the spec are added to the defaults.
+  // `lisp` asks for CSP bypass so a page can fetch a callback Nyxt registered.
+  // Without that bit the page's Content-Security-Policy blocks the fetch, and
+  // the minimap never hears about scrolling.
   const int builtin_options = CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
                               CEF_SCHEME_OPTION_CORS_ENABLED | CEF_SCHEME_OPTION_FETCH_ENABLED;
-  const char* builtin[] = {"nyxt", "nyxt-resource", "lisp", "gopher", "gemini", nullptr};
-  for (const char** name = builtin; *name; ++name)
-    registrar->AddCustomScheme(*name, builtin_options);
   const std::string& stored = cl_cef_scheme_spec_storage();
   const char* spec = stored.empty() ? std::getenv("CL_CEF_SCHEMES") : stored.c_str();
-  for (const auto& scheme : cl_cef_parse_schemes(spec)) {
+  const std::vector<cl_cef_scheme_spec> listed = cl_cef_parse_schemes(spec);
+  const char* builtin[] = {"nyxt", "nyxt-resource", "lisp", "gopher", "gemini", nullptr};
+  for (const char** name = builtin; *name; ++name)
+    registrar->AddCustomScheme(*name, cl_cef_scheme_options(*name, listed, builtin_options));
+  for (const auto& scheme : listed) {
     bool known = false;
     for (const char** name = builtin; *name; ++name) {
       if (scheme.name == *name) {
