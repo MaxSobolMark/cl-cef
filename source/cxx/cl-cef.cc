@@ -1964,6 +1964,41 @@ void BeginShutdown() {
   PostUI([] { CloseTrackedBrowsers(); });
 }
 
+// CEF reports the root of a fenced frame as a main frame. YouTube loads
+// follow-on ad measurement there, and that URL would replace the page.
+// The address bar is the visible navigation entry.
+std::string VisiblePageUrl(CefRefPtr<CefBrowser> browser) {
+  if (!browser)
+    return {};
+  CefRefPtr<CefBrowserHost> host = browser->GetHost();
+  if (!host)
+    return {};
+  CefRefPtr<CefNavigationEntry> entry = host->GetVisibleNavigationEntry();
+  if (!entry || !entry->IsValid())
+    return {};
+  return entry->GetURL().ToString();
+}
+
+bool ReportsVisibleUrl(CefRefPtr<CefBrowser> browser, const std::string& url) {
+  if (!CefCurrentlyOn(TID_UI))
+    return false;
+  std::string visible = VisiblePageUrl(browser);
+  return visible.empty() || url == visible;
+}
+
+// True when FRAME has committed a document that is not the visible page.
+// A failed load of the visible page does not commit, so its frame URL stays
+// empty or equal to that page and is not nested.
+bool NestedMainFrame(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
+  if (!frame || !frame->IsMain() || !CefCurrentlyOn(TID_UI))
+    return false;
+  std::string visible = VisiblePageUrl(browser);
+  if (visible.empty())
+    return false;
+  std::string committed = frame->GetURL().ToString();
+  return !committed.empty() && committed != visible;
+}
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefLoadHandler,
@@ -2157,7 +2192,6 @@ class Client : public CefClient,
   void OnLoadStart(CefRefPtr<CefBrowser> browser,
                    CefRefPtr<CefFrame> frame,
                    TransitionType transition_type) override {
-    (void)browser;
     (void)transition_type;
     if (!frame)
       return;
@@ -2168,16 +2202,15 @@ class Client : public CefClient,
     std::string cosmetic = CosmeticFor(frame->GetURL().ToString());
     if (!cosmetic.empty())
       ApplyCss(frame, "cl-cef-adblock", cosmetic);
-    if (!frame->IsMain())
+    std::string url = frame->GetURL().ToString();
+    if (!frame->IsMain() || !ReportsVisibleUrl(browser, url))
       return;
-    Emit(view_id_,
-         "{\"event\":\"did-start-loading\",\"url\":" + JsonString(frame->GetURL().ToString()) + "}");
+    Emit(view_id_, "{\"event\":\"did-start-loading\",\"url\":" + JsonString(url) + "}");
   }
 
   void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                  CefRefPtr<CefFrame> frame,
                  int http_status_code) override {
-    (void)browser;
     (void)http_status_code;
     if (!frame)
       return;
@@ -2188,10 +2221,10 @@ class Client : public CefClient,
     std::string cosmetic = CosmeticFor(frame->GetURL().ToString());
     if (!cosmetic.empty())
       ApplyCss(frame, "cl-cef-adblock", cosmetic);
-    if (!frame->IsMain())
+    std::string url = frame->GetURL().ToString();
+    if (!frame->IsMain() || !ReportsVisibleUrl(browser, url))
       return;
-    Emit(view_id_,
-         "{\"event\":\"did-finish-load\",\"url\":" + JsonString(frame->GetURL().ToString()) + "}");
+    Emit(view_id_, "{\"event\":\"did-finish-load\",\"url\":" + JsonString(url) + "}");
   }
 
   void OnLoadError(CefRefPtr<CefBrowser> browser,
@@ -2199,8 +2232,7 @@ class Client : public CefClient,
                    ErrorCode error_code,
                    const CefString& error_text,
                    const CefString& failed_url) override {
-    (void)browser;
-    if (!frame || !frame->IsMain())
+    if (!frame || !frame->IsMain() || NestedMainFrame(browser, frame))
       return;
     auto view = FindView(view_id_);
     if (!view || view->destroying)
@@ -2214,13 +2246,15 @@ class Client : public CefClient,
   void OnAddressChange(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
                        const CefString& url) override {
-    (void)browser;
     if (!frame || !frame->IsMain())
       return;
     auto view = FindView(view_id_);
     if (!view || view->destroying)
       return;
-    Emit(view_id_, "{\"event\":\"address-change\",\"url\":" + JsonString(url.ToString()) + "}");
+    std::string next = url.ToString();
+    if (!ReportsVisibleUrl(browser, next))
+      return;
+    Emit(view_id_, "{\"event\":\"address-change\",\"url\":" + JsonString(next) + "}");
   }
 
   void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
@@ -2334,14 +2368,15 @@ class Client : public CefClient,
                       CefRefPtr<CefRequest> request,
                       bool user_gesture,
                       bool is_redirect) override {
-    (void)request;
     (void)user_gesture;
     if (router_)
       router_->OnBeforeBrowse(browser, frame);
-    if (is_redirect && frame && frame->IsMain() && request)
-      Emit(view_id_,
-           "{\"event\":\"did-redirect-navigation\",\"url\":" +
-               JsonString(request->GetURL().ToString()) + "}");
+    if (is_redirect && frame && frame->IsMain() && request) {
+      std::string next = request->GetURL().ToString();
+      if (ReportsVisibleUrl(browser, next))
+        Emit(view_id_,
+             "{\"event\":\"did-redirect-navigation\",\"url\":" + JsonString(next) + "}");
+    }
     return false;
   }
 
@@ -2460,13 +2495,19 @@ class Client : public CefClient,
                           CefRefPtr<CefRequest> request,
                           CefRefPtr<CefResponse> response,
                           CefString& new_url) override {
-    (void)browser;
     (void)request;
     (void)response;
-    if (!frame || !frame->IsMain())
+    if (!frame || !frame->IsMain() || !browser)
       return;
-    Emit(view_id_,
-         "{\"event\":\"did-redirect-navigation\",\"url\":" + JsonString(new_url.ToString()) + "}");
+    // This callback runs on the IO thread. The visible entry is UI-thread only.
+    std::string next = new_url.ToString();
+    int id = view_id_;
+    PostUI([id, browser, next]() {
+      auto view = FindView(id);
+      if (!view || view->destroying || !ReportsVisibleUrl(browser, next))
+        return;
+      Emit(id, "{\"event\":\"did-redirect-navigation\",\"url\":" + JsonString(next) + "}");
+    });
   }
 
   bool CanDownload(CefRefPtr<CefBrowser> browser,
@@ -4632,7 +4673,12 @@ void cl_cef_view_load_html(int id, const char* html) {
 char* cl_cef_view_get_url(int id) {
   auto record = FindView(id);
   std::string url = CallUI([&]() {
-    if (record && record->browser && record->browser->GetMainFrame())
+    if (!record || !record->browser)
+      return std::string();
+    std::string visible = VisiblePageUrl(record->browser);
+    if (!visible.empty())
+      return visible;
+    if (record->browser->GetMainFrame())
       return record->browser->GetMainFrame()->GetURL().ToString();
     return std::string();
   });
