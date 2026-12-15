@@ -1043,6 +1043,10 @@ class QueryHandler : public CefMessageRouterBrowserSide::Handler {
     } else if (kind == "hover") {
       Emit(view_id_,
            "{\"event\":\"hover\",\"url\":" + JsonString(dict->GetString("url").ToString()) + "}");
+    } else if (kind == "page-scroll") {
+      Emit(view_id_, "{\"event\":\"page-scroll\"}");
+    } else if (kind == "page-settled") {
+      Emit(view_id_, "{\"event\":\"page-settled\"}");
     }
   }
 

@@ -6,6 +6,8 @@
  * Custom schemes are read from CL_CEF_SCHEMES, which the parent publishes
  * before CefInitialize. The render-process side of CefMessageRouter installs
  * window.cefQuery so page scripts can report input to the browser process.
+ * A scroll listener uses that same channel. It is not a network fetch, so a
+ * page Content-Security-Policy cannot block it and does not have to be bypassed.
  */
 
 #include "schemes.hh"
@@ -72,6 +74,104 @@ const char kInputScript[] = R"JS(
     }
     if (href) send({kind: "hover", url: href});
   }, true);
+  if (window !== window.top) return;
+  var scrolling = false, scrollTimer = 0, scheduled = false, last = -1;
+  var dirty = false, quietTimer = 0, seen = false, lastH = 0, lastW = 0, lastN = -1, lastImg = 0;
+  var imageLoads = 0;
+  function fingerprint() {
+    var el = document.scrollingElement || document.documentElement;
+    var imgs = document.images, n = 0, i;
+    for (i = 0; i < imgs.length; i++) if (imgs[i].complete && imgs[i].naturalWidth) n++;
+    return [(el && el.scrollHeight) || 1, (el && el.scrollWidth) || 1, n, imageLoads];
+  }
+  function remember(fp) {
+    seen = true;
+    lastH = fp[0];
+    lastW = fp[1];
+    lastN = fp[2];
+    lastImg = fp[3];
+  }
+  function changed(fp) {
+    return !seen || fp[0] !== lastH || fp[1] !== lastW || fp[2] !== lastN || fp[3] !== lastImg;
+  }
+  function settle() {
+    if (scrolling || !dirty) return;
+    dirty = false;
+    var fp = fingerprint();
+    if (!changed(fp)) return;
+    remember(fp);
+    send({kind: "page-settled"});
+  }
+  function arm(reset) {
+    if (quietTimer) {
+      if (!reset) return;
+      clearTimeout(quietTimer);
+      quietTimer = 0;
+    }
+    quietTimer = setTimeout(function () {
+      quietTimer = 0;
+      if (scrolling) { arm(false); return; }
+      settle();
+    }, 500);
+  }
+  function poke(reset) { dirty = true; arm(reset); }
+  function onScroll() {
+    scrolling = true;
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(function () {
+      scrolling = false;
+      scrollTimer = 0;
+      dirty = true;
+      if (quietTimer) { clearTimeout(quietTimer); quietTimer = 0; }
+      settle();
+    }, 500);
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(function () {
+      scheduled = false;
+      var el = document.scrollingElement || document.documentElement;
+      var h = (el && el.scrollHeight) || 1;
+      var bucket = Math.round((window.scrollY || 0) / h * 400);
+      if (bucket === last) return;
+      last = bucket;
+      send({kind: "page-scroll"});
+    });
+  }
+  function onImage(event) {
+    var target = event.target;
+    if (target && target.localName === "img") poke(true);
+  }
+  function noteImageEntries(entries) {
+    var added = 0, i, kind;
+    for (i = 0; i < entries.length; i++) {
+      kind = entries[i].initiatorType;
+      /* img elements inside a shadow root never reach document.images or a
+       * window load listener. YouTube paints its thumbnails that way. */
+      if (kind === "img" || kind === "image") added++;
+    }
+    if (!added) return;
+    imageLoads += added;
+    poke(true);
+  }
+  window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("load", onImage, true);
+  if (window.MutationObserver && document.documentElement) {
+    var observer = new MutationObserver(function () { poke(false); });
+    observer.observe(document.documentElement, {childList: true, subtree: true});
+  }
+  if (window.PerformanceObserver) {
+    try {
+      var resources = new PerformanceObserver(function (list) { noteImageEntries(list.getEntries()); });
+      resources.observe({type: "resource", buffered: true});
+    } catch (e) {}
+  }
+  /* Layout can grow after the nodes we can see are already in place. */
+  setInterval(function () {
+    if (scrolling) return;
+    if (changed(fingerprint())) poke(false);
+  }, 500);
+  window.__clCefPage = {get scrolling() { return scrolling; }};
+  poke(true);
 })();
 )JS";
 
