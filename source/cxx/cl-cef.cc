@@ -4922,7 +4922,7 @@ void* cl_cef_view_capture_screenshot(int id,
   if (!record)
     return nullptr;
   if (quality < 1)
-    quality = 60;
+    quality = 80;
   if (quality > 100)
     quality = 100;
   if (max_width < 1)
@@ -4932,7 +4932,7 @@ void* cl_cef_view_capture_screenshot(int id,
 
   auto visible_params = [quality]() {
     CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
-    params->SetString("format", "jpeg");
+    params->SetString("format", "webp");
     params->SetInt("quality", quality);
     params->SetBool("optimizeForSpeed", true);
     params->SetBool("fromSurface", true);

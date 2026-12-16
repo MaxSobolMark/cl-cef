@@ -222,7 +222,7 @@ int cl_cef_view_post_bytes(int id, const char* name, const void* bytes, size_t s
 char* cl_cef_view_execute_javascript_sync(int id, const char* code, int* success);
 
 /*
- * JPEG of the page. BEYOND_VIEWPORT 0 is the visible frame. Non-zero is the
+ * Lossy WebP of the page. BEYOND_VIEWPORT 0 is the visible frame. Non-zero is the
  * whole document, scaled to fit MAX_WIDTH and MAX_HEIGHT. QUALITY is 1-100.
  * Returns malloc'd bytes. *SIZE is the byte count. *SUCCESS is 1 on success.
  * Must not be called on the UI thread. Caller frees with cl_cef_string_free.

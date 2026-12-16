@@ -150,8 +150,8 @@ Must be called off the CEF UI thread. USER-GESTURE is ignored."
                                &key beyond-viewport-p
                                     (max-width 480)
                                     (max-height 4096)
-                                    (quality 60))
-  "Return JPEG bytes of the page, or NIL.
+                                    (quality 80))
+  "Return lossy WebP bytes of the page, or NIL.
 BEYOND-VIEWPORT-P paints the whole document offscreen, scaled to fit
 MAX-WIDTH and MAX-HEIGHT. The live view is not resized. Otherwise the image
 is the visible page. Must be called off the CEF UI thread. An older libcl-cef
