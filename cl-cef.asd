@@ -16,13 +16,15 @@
                cl-json
                cl-ppcre
                nclasses
+               parenscript
                uiop)
   :components ((:module "lisp"
                 :pathname "source/lisp"
                 :components
                 ((:file "package")
                  (:file "library" :depends-on ("package"))
-                 (:file "core" :depends-on ("package" "library"))
+                 (:file "input-script" :depends-on ("package"))
+                 (:file "core" :depends-on ("package" "library" "input-script"))
                  (:file "procedural" :depends-on ("package"))
                  (:file "adblock" :depends-on ("package" "core" "procedural"))
                  (:file "protocol" :depends-on ("package" "core"))

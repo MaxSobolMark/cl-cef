@@ -414,6 +414,7 @@ thread. When ONCE-P is non-nil, CALLBACK is removed after it runs."))
       (error "CEF helper ~a does not exist. Build cl-cef with CMake first."
              subprocess))
     (ensure-directory cache)
+    (write-input-script cache)
     (multiple-value-bind (argc argv)
         (foreign-argv (command-line-argv
                        (append (launch-options interface)
