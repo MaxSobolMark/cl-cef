@@ -413,6 +413,10 @@ std::mutex g_mu;
 int g_next_id = 1;
 std::unordered_map<int, std::shared_ptr<ViewRecord>> g_views;
 std::unordered_map<int, std::shared_ptr<WindowRecord>> g_windows;
+// Alloy browser views do not create a browser until they belong to a window.
+// Background buffers park here so their pages can load before they are shown.
+CefRefPtr<CefWindow> g_holder_window;
+CefRefPtr<CefWindowDelegate> g_holder_delegate;
 std::unordered_map<int, int> g_browser_to_view;
 std::unordered_map<uint32_t, CefRefPtr<CefDownloadItemCallback>> g_download_callbacks;
 std::string g_download_directory;
@@ -950,6 +954,8 @@ void FocusView(const std::shared_ptr<ViewRecord>& record) {
     return;
   CefRefPtr<CefWindow> window = record->widget->GetWindow();
   if (!window)
+    return;
+  if (g_holder_window && window->IsSame(g_holder_window))
     return;
   if (!window->IsActive())
     window->Activate();
@@ -1917,6 +1923,11 @@ void CloseTrackedBrowsers() {
                 g_menu = nullptr;
                 g_download_callbacks.clear();
                 ReleaseAppIcon();
+                if (g_holder_window) {
+                  g_holder_window->Close();
+                  g_holder_window = nullptr;
+                  g_holder_delegate = nullptr;
+                }
                 {
                   std::lock_guard<std::mutex> lock(g_browser_mu);
                   g_browsers.clear();
@@ -2923,6 +2934,52 @@ class WindowDelegate : public CefWindowDelegate {
   bool emitting_bounds_ = false;
   IMPLEMENT_REFCOUNTING(WindowDelegate);
 };
+
+class HolderDelegate : public CefWindowDelegate {
+ public:
+  // A Chrome window can host every Alloy page view. An Alloy window cannot.
+  cef_runtime_style_t GetWindowRuntimeStyle() override {
+    return CEF_RUNTIME_STYLE_CHROME;
+  }
+
+  CefRect GetInitialBounds(CefRefPtr<CefWindow> window) override {
+    (void)window;
+    return CefRect(-32000, -32000, 800, 600);
+  }
+
+  cef_show_state_t GetInitialShowState(CefRefPtr<CefWindow> window) override {
+    (void)window;
+    return CEF_SHOW_STATE_HIDDEN;
+  }
+
+  bool IsFrameless(CefRefPtr<CefWindow> window) override {
+    (void)window;
+    return true;
+  }
+
+  void OnWindowCreated(CefRefPtr<CefWindow> window) override {
+    if (window)
+      window->Hide();
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(HolderDelegate);
+};
+
+void ParkUnparentedView(const std::shared_ptr<ViewRecord>& record) {
+  if (!record || !record->widget || record->destroying)
+    return;
+  if (record->widget->GetParentView())
+    return;
+  if (!g_holder_window) {
+    g_holder_delegate = new HolderDelegate();
+    g_holder_window = CefWindow::CreateTopLevelWindow(g_holder_delegate);
+    if (g_holder_window)
+      g_holder_window->Hide();
+  }
+  if (g_holder_window)
+    g_holder_window->AddChildView(record->widget);
+}
 
 class BrowserApp : public CefApp, public CefBrowserProcessHandler {
  public:
@@ -4334,6 +4391,7 @@ void ViewContextHandler::OnRequestContextInitialized(CefRefPtr<CefRequestContext
         new BrowserViewDelegate(style_, record_->id));
     PaintViewBackground(record_->widget, record_->background_color, record_->transparent_background);
     ApplyViewDecorations(record_);
+    ParkUnparentedView(record_);
   }
   Finish();
 }
@@ -4379,6 +4437,7 @@ int cl_cef_view_create(const char* url, int alloy, int isolated, unsigned int ba
           new BrowserViewDelegate(style, record->id));
       PaintViewBackground(record->widget, record->background_color, record->transparent_background);
       ApplyViewDecorations(record);
+      ParkUnparentedView(record);
     });
   }
   if (!record->widget) {
