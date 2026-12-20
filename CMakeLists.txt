@@ -76,7 +76,14 @@ add_executable(cl-cef-helper source/cxx/helper.cc source/cxx/schemes.hh)
 target_compile_features(cl-cef-helper PRIVATE cxx_std_20)
 target_include_directories(cl-cef-helper PRIVATE "${CEF_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/source/cxx")
 add_dependencies(cl-cef-helper libcef_dll_wrapper)
-target_link_libraries(cl-cef-helper PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS})
+if(OS_MAC)
+  # The macOS sandbox must be entered before the CEF framework loads, so the
+  # helper loads the framework at runtime (CefScopedLibraryLoader) instead of
+  # linking it. libcef_dll_wrapper provides the runtime-loading stubs.
+  target_link_libraries(cl-cef-helper PRIVATE libcef_dll_wrapper ${CEF_STANDARD_LIBS})
+else()
+  target_link_libraries(cl-cef-helper PRIVATE libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS})
+endif()
 set_target_properties(cl-cef-helper PROPERTIES
   BUILD_RPATH "$ORIGIN"
   INSTALL_RPATH "$ORIGIN")

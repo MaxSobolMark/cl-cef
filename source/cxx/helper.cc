@@ -33,6 +33,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#include "include/cef_sandbox_mac.h"
+#include "include/wrapper/cef_library_loader.h"
+#endif
+
 namespace {
 
 std::string& InputScript() {
@@ -138,9 +143,24 @@ int main(int argc, char* argv[]) {
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == 1)
     _exit(0);
 #endif
+  /* Read the scheme list and input script before the sandbox is entered: they
+   * live in the user data directory, which sandboxed processes cannot read. */
   cl_cef_note_schemes_from_argv(argc, argv);
   cl_cef_note_schemes_from_user_data(argc, argv);
   LoadInputScript(argc, argv);
+#if defined(__APPLE__)
+  /* Enter the macOS sandbox before the CEF framework is loaded, as CEF
+   * requires. When the browser process runs with the sandbox disabled, this
+   * returns success without restricting the process. The framework is loaded
+   * at runtime (the helper does not link it), from
+   * ../../../Chromium Embedded Framework.framework relative to the helper. */
+  CefScopedSandboxContext sandbox_context;
+  if (!sandbox_context.Initialize(argc, argv))
+    return 1;
+  CefScopedLibraryLoader library_loader;
+  if (!library_loader.LoadInHelper())
+    return 1;
+#endif
   CefMainArgs main_args(argc, argv);
   CefRefPtr<HelperApp> app = new HelperApp();
   int code = CefExecuteProcess(main_args, app, nullptr);
