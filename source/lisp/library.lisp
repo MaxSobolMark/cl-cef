@@ -196,6 +196,11 @@
   (view-id :int)
   (side :int))
 
+(defcef "cl_cef_window_set_split_view" :void
+  (window-id :int)
+  (view-id :int)
+  (ratio :int))
+
 (defcef "cl_cef_window_set_viewport_frame" :void
   (window-id :int)
   (enabled :int)

@@ -389,6 +389,8 @@ struct WindowRecord {
   CefRefPtr<CefPanel> content;
   CefRefPtr<CefBoxLayout> content_layout;
   int page_view_id = 0;
+  int split_view_id = 0;
+  int split_ratio = 500;
   std::vector<int> left_view_ids;
   std::vector<int> right_view_ids;
   std::vector<int> bar_view_ids;
@@ -3951,6 +3953,8 @@ void DetachFromWindowSlots(const std::shared_ptr<WindowRecord>& window, int view
     return;
   if (window->page_view_id == view_id)
     window->page_view_id = 0;
+  if (window->split_view_id == view_id)
+    window->split_view_id = 0;
   EraseId(window->left_view_ids, view_id);
   EraseId(window->right_view_ids, view_id);
   EraseId(window->bar_view_ids, view_id);
@@ -3993,22 +3997,43 @@ void LayoutWindowViews(const std::shared_ptr<WindowRecord>& window) {
   window->height = win_h;
 
   std::vector<CefRefPtr<CefView>> z_order;
+  int page_count = 0;
+
+  auto place_page = [&](const std::shared_ptr<ViewRecord>& page, int x, int width) {
+    if (!page || !page->widget || page->destroying)
+      return;
+    EnsureWindowChild(window->window, page->widget);
+    page->widget->SetInsets(CefInsets(0, 0, 0, 0));
+    page->widget->SetVisible(true);
+    page->widget->SetFocusable(true);
+    page->x = x;
+    page->y = 0;
+    page->width = width;
+    page->height = win_h;
+    page->widget->SetBounds(CefRect(x, 0, width, win_h));
+    ApplyViewDecorations(page);
+    z_order.push_back(page->widget);
+    page_count += 1;
+  };
 
   if (window->page_view_id > 0) {
-    if (auto page = FindView(window->page_view_id)) {
-      if (page->widget && !page->destroying) {
-        EnsureWindowChild(window->window, page->widget);
-        page->widget->SetInsets(CefInsets(0, 0, 0, 0));
-        page->widget->SetVisible(true);
-        page->widget->SetFocusable(true);
-        page->x = 0;
-        page->y = 0;
-        page->width = win_w;
-        page->height = win_h;
-        page->widget->SetBounds(CefRect(0, 0, win_w, win_h));
-        ApplyViewDecorations(page);
-        z_order.push_back(page->widget);
-      }
+    auto page = FindView(window->page_view_id);
+    auto split = window->split_view_id > 0 ? FindView(window->split_view_id) : nullptr;
+    bool split_ok = split && split->widget && !split->destroying &&
+                    window->split_view_id != window->page_view_id;
+    if (split_ok) {
+      int ratio = window->split_ratio;
+      if (ratio < 100)
+        ratio = 100;
+      if (ratio > 900)
+        ratio = 900;
+      int left_w = std::max(1, win_w * ratio / 1000);
+      if (left_w >= win_w)
+        left_w = win_w - 1;
+      place_page(page, 0, left_w);
+      place_page(split, left_w, win_w - left_w);
+    } else {
+      place_page(page, 0, win_w);
     }
   }
 
@@ -4125,18 +4150,14 @@ void LayoutWindowViews(const std::shared_ptr<WindowRecord>& window) {
         true, cut_x, cut_y, cut_w, cut_h,
         window->frame_radius, window->frame_blur,
         window->frame_tint_color, window->frame_border_color);
-    auto insert_pos = (!z_order.empty() && window->page_view_id > 0)
-                          ? (z_order.begin() + 1)
-                          : z_order.begin();
+    auto insert_pos = z_order.begin() + std::min(page_count, static_cast<int>(z_order.size()));
     z_order.insert(insert_pos, window->matte);
   } else if (window->matte) {
     window->matte->SetViewportCutout(false, 0, 0, 0, 0, 0, 0, 0, 0);
     window->matte->SetVisible(false);
     CefRefPtr<CefView> parent = window->matte->GetParentView();
     if (parent && parent->IsSame(window->window)) {
-      auto insert_pos = (!z_order.empty() && window->page_view_id > 0)
-                            ? (z_order.begin() + 1)
-                            : z_order.begin();
+      auto insert_pos = z_order.begin() + std::min(page_count, static_cast<int>(z_order.size()));
       z_order.insert(insert_pos, window->matte);
     }
   }
@@ -4190,6 +4211,8 @@ void PlaceContentView(const std::shared_ptr<WindowRecord>& window,
     window->left_view_ids.push_back(view->id);
   else if (view->content_slot == 2)
     window->right_view_ids.push_back(view->id);
+  else if (view->content_slot == 3)
+    window->split_view_id = view->id;
   else
     window->page_view_id = view->id;
   LayoutWindowViews(window);
@@ -4323,6 +4346,25 @@ void cl_cef_window_add_content_view(int window_id, int view_id, int side) {
   if (view)
     view->content_slot = side;
   CallUI([window, view]() { PlaceContentView(window, view); });
+}
+
+void cl_cef_window_set_split_view(int window_id, int view_id, int ratio) {
+  auto window = FindWindow(window_id);
+  if (!window)
+    return;
+  CallUI([window, view_id, ratio]() {
+    window->split_ratio = ratio;
+    if (view_id <= 0) {
+      window->split_view_id = 0;
+      LayoutWindowViews(window);
+      return;
+    }
+    auto view = FindView(view_id);
+    if (!view)
+      return;
+    view->content_slot = 3;
+    PlaceContentView(window, view);
+  });
 }
 
 void cl_cef_window_set_viewport_frame(int window_id,

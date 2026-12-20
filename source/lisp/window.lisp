@@ -146,6 +146,16 @@ as that page. A side view's width comes from `set-side-width'."
   (cl-cef-window-add-content-view (id window) (id view) (content-side-code side))
   (remember-view window view))
 
+(export-always 'set-split-view)
+(defmethod set-split-view ((window window) view &key (ratio 500))
+  "Show VIEW as the right page of a vertical split.
+VIEW NIL clears the split and leaves the left page filling the window.
+RATIO is the left pane's share of the window width, in thousandths."
+  (cl-cef-window-set-split-view (id window) (if view (id view) 0) (or ratio 500))
+  (when view
+    (remember-view window view))
+  view)
+
 (export-always 'add-view-at)
 (defmethod add-view-at ((window window) (view view) index)
   "Insert VIEW at INDEX in WINDOW's vertical stack. 0 is the top."

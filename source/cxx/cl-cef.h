@@ -152,6 +152,9 @@ void cl_cef_window_remove_view(int window_id, int view_id);
 /* SIDE is 0 for the page, 1 for the left of it, 2 for the right.
  * The page keeps the width the side strips do not use. */
 void cl_cef_window_add_content_view(int window_id, int view_id, int side);
+/* VIEW_ID 0 clears the split. RATIO is the left pane's share of the window
+ * width, in thousandths. The left page stays page_view_id. */
+void cl_cef_window_set_split_view(int window_id, int view_id, int ratio);
 void cl_cef_window_set_viewport_frame(int window_id,
                                       int enabled,
                                       int top,

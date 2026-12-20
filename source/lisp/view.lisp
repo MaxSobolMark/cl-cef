@@ -105,7 +105,8 @@ COLOR is an opaque ARGB integer. 0 uses the process default."
   (ecase side
     (:page 0)
     (:left 1)
-    (:right 2)))
+    (:right 2)
+    (:split 3)))
 
 (export-always 'set-side-width)
 (defmethod set-side-width ((view view) width &key (side :left))
