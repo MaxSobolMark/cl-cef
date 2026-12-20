@@ -2253,7 +2253,6 @@ class Client : public CefClient,
                      CefEventHandle os_event,
                      bool* is_keyboard_shortcut) override {
     (void)browser;
-    (void)os_event;
     (void)is_keyboard_shortcut;
     if (event.type != KEYEVENT_RAWKEYDOWN && event.type != KEYEVENT_KEYUP)
       return false;
@@ -2261,16 +2260,35 @@ class Client : public CefClient,
     std::string character;
     if (event.character >= 32 && event.character < 127)
       character.assign(1, static_cast<char>(event.character));
+    uint32_t modifiers = event.modifiers;
+#if defined(OS_MAC) || defined(__APPLE__)
+    // Right Option acts as Control. NSEvent's modifierFlags keep the
+    // device-dependent bits that tell the two Option keys apart; CEF drops them.
+    if (os_event && (modifiers & EVENTFLAG_ALT_DOWN)) {
+      using SendFlags = unsigned long (*)(id, SEL);
+      const unsigned long flags = reinterpret_cast<SendFlags>(objc_msgSend)(
+          reinterpret_cast<id>(os_event), sel_registerName("modifierFlags"));
+      const unsigned long kLeftOption = 0x20;   // NX_DEVICELALTKEYMASK
+      const unsigned long kRightOption = 0x40;  // NX_DEVICERALTKEYMASK
+      if (flags & kRightOption) {
+        modifiers |= EVENTFLAG_CONTROL_DOWN;
+        if (!(flags & kLeftOption))
+          modifiers &= ~static_cast<uint32_t>(EVENTFLAG_ALT_DOWN);
+      }
+    }
+#else
+    (void)os_event;
+#endif
     int consumed = Emit(
         view_id_,
         std::string("{\"event\":\"before-input-event\",\"type\":") + JsonString(type) +
             ",\"windowsKeyCode\":" + std::to_string(event.windows_key_code) +
-            ",\"modifiers\":" + std::to_string(event.modifiers) +
+            ",\"modifiers\":" + std::to_string(modifiers) +
             ",\"character\":" + JsonString(character) +
-            ",\"shift\":" + ((event.modifiers & EVENTFLAG_SHIFT_DOWN) ? "true" : "false") +
-            ",\"control\":" + ((event.modifiers & EVENTFLAG_CONTROL_DOWN) ? "true" : "false") +
-            ",\"alt\":" + ((event.modifiers & EVENTFLAG_ALT_DOWN) ? "true" : "false") +
-            ",\"meta\":" + ((event.modifiers & EVENTFLAG_COMMAND_DOWN) ? "true" : "false") + "}");
+            ",\"shift\":" + ((modifiers & EVENTFLAG_SHIFT_DOWN) ? "true" : "false") +
+            ",\"control\":" + ((modifiers & EVENTFLAG_CONTROL_DOWN) ? "true" : "false") +
+            ",\"alt\":" + ((modifiers & EVENTFLAG_ALT_DOWN) ? "true" : "false") +
+            ",\"meta\":" + ((modifiers & EVENTFLAG_COMMAND_DOWN) ? "true" : "false") + "}");
     return consumed != 0;
   }
 
