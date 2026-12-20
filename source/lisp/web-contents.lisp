@@ -145,6 +145,20 @@ Must be called off the CEF UI thread. USER-GESTURE is ignored."
         (when json
           (cl-json:decode-json-from-string json))))))
 
+(export-always 'devtools-call)
+(defmethod devtools-call ((web-contents web-contents) method &optional params-json)
+  "Run DevTools METHOD on WEB-CONTENTS and return the result JSON string.
+PARAMS-JSON is a JSON object, or NIL for no parameters.
+Must be called off the CEF UI thread. Returns NIL when the call fails."
+  (cffi:with-foreign-object (success :int)
+    (let ((pointer (cl-cef-view-devtools-call (id web-contents)
+                                              method
+                                              (or params-json "")
+                                              success)))
+      (unless (plusp (cffi:mem-ref success :int))
+        (return-from devtools-call nil))
+      (take-string pointer))))
+
 (export-always 'capture-screenshot)
 (defmethod capture-screenshot ((web-contents web-contents)
                                &key beyond-viewport-p

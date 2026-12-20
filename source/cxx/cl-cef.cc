@@ -5006,6 +5006,37 @@ char* cl_cef_view_execute_javascript_sync(int id, const char* code, int* success
   return waiter->success ? Dup(waiter->json) : nullptr;
 }
 
+char* cl_cef_view_devtools_call(int id,
+                                const char* method,
+                                const char* params_json,
+                                int* success) {
+  if (success)
+    *success = 0;
+  if (!method || !method[0] || CefCurrentlyOn(TID_UI))
+    return nullptr;
+  auto record = FindView(id);
+  if (!record)
+    return nullptr;
+  std::string params = params_json ? params_json : "";
+  bool ok = false;
+  std::string json = DevToolsCall(
+      record, method,
+      [params]() -> CefRefPtr<CefDictionaryValue> {
+        if (params.empty())
+          return CefDictionaryValue::Create();
+        CefRefPtr<CefValue> value = CefParseJSON(params, JSON_PARSER_RFC);
+        if (!value || value->GetType() != VTYPE_DICTIONARY)
+          return nullptr;
+        return value->GetDictionary();
+      },
+      &ok);
+  if (!ok)
+    return nullptr;
+  if (success)
+    *success = 1;
+  return Dup(json);
+}
+
 void* cl_cef_view_capture_screenshot(int id,
                                      int beyond_viewport,
                                      int max_width,

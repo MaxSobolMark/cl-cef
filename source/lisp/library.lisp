@@ -372,6 +372,12 @@
   (code :string)
   (success :pointer))
 
+(defcef "cl_cef_view_devtools_call" :pointer
+  (id :int)
+  (method :string)
+  (params-json :string)
+  (success :pointer))
+
 (defcef "cl_cef_view_capture_screenshot" :pointer
   (id :int)
   (beyond-viewport :int)
