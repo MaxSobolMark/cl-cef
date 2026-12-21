@@ -75,6 +75,11 @@ void cl_cef_request_decision_set(cl_cef_request_decision* decision,
                                  int block,
                                  const char* css);
 
+/* Main document script to run before the page's first script. SCRIPT must
+ * check the frame and URL because a navigation can redirect. */
+void cl_cef_request_decision_script(cl_cef_request_decision* decision,
+                                    const char* script);
+
 /* REPLACEMENTS is the length-prefixed body rewrite from the adblocker.
  * Empty leaves the body unchanged. Call after cl_cef_request_decision_set. */
 void cl_cef_request_decision_replace(cl_cef_request_decision* decision,

@@ -5,11 +5,11 @@
 ;;;;
 ;;;; Network filters are indexed by hostname or by a literal token, which is
 ;;;; what keeps a full EasyList match off the linear scan. Cosmetic filters
-;;;; become one stylesheet per page. Procedural operators, `##^' HTML filters,
-;;;; and `##+js(nostif)' run as a script beside that sheet. A literal
-;;;; `$replace' rewrites the response body. `$csp' is parsed and does not
-;;;; block. Regex `$replace', `$removeparam', `$rewrite', and `$header' are
-;;;; not applied as blocks.
+;;;; become one stylesheet per page. Procedural operators and `##^' HTML
+;;;; filters run on the DOM. `##+js(nostif)' runs at document creation.
+;;;; A literal `$replace' rewrites the response body. `$csp' is parsed and
+;;;; does not block. Regex `$replace', `$removeparam', `$rewrite', and
+;;;; `$header' are not applied as blocks.
 ;;;;
 ;;;; YouTube's pre-roll is decided before the video starts, from `adPlacements'
 ;;;; and `adSlots' in the player response. Firefox uBlock Origin renames those
@@ -1358,10 +1358,10 @@ default lists."))
            (let ((statement (cosmetic-statement selector :hide)))
              (when statement
                (push statement jobs)))))))
-    (wrap-page-script (nreverse immediate) (nreverse jobs))))
+    (values (wrap-page-script (nreverse jobs)) (nreverse immediate))))
 
 (defun build-cosmetic (adblocker url)
-  "A cons of the stylesheet and the procedural script for URL."
+  "The stylesheet, procedural script and scriptlet forms for URL."
   (let* ((url (strip-fragment url))
          (folded (string-downcase url))
          (host (or (url-host folded) ""))
@@ -1398,8 +1398,9 @@ default lists."))
                       (consider selector t))
                     (dolist (selector (matching-selectors (specific-rules adblocker) host excluded))
                       (consider selector nil))
-                    (cons (selectors-to-css css-selectors)
-                          (or (script-for-selectors script-selectors) "")))))))))
+                    (multiple-value-bind (script scriptlets)
+                        (script-for-selectors script-selectors)
+                      (list (selectors-to-css css-selectors) script scriptlets)))))))))
 
 (defun add-replacement (pairs pair)
   (if (member pair pairs :test #'equal)
@@ -1515,23 +1516,29 @@ TYPE is a keyword such as :script, :image, :document, :subdocument, or
 (defmethod cosmetic-css ((adblocker adblocker) url)
   "Stylesheet that hides elements on the page URL. Empty when there is nothing to hide."
   (bt:with-recursive-lock-held ((update-lock adblocker))
-    (car (build-cosmetic adblocker url))))
+    (first (build-cosmetic adblocker url))))
 
 (export-always 'cosmetic-script)
 (defmethod cosmetic-script ((adblocker adblocker) url)
   "Page script for procedural filters, HTML filters, and scriptlets on URL.
 Empty when the page needs none."
   (bt:with-recursive-lock-held ((update-lock adblocker))
-    (cdr (build-cosmetic adblocker url))))
+    (destructuring-bind (css script scriptlets) (build-cosmetic adblocker url)
+      (declare (ignore css))
+      (concatenate 'string (scriptlet-script scriptlets) script))))
 
-(defun cosmetic-payload (adblocker url)
-  "Stylesheet and page script joined for the renderer.
-A unit separator divides them. The script is absent when there is nothing to run."
+(defun cosmetic-payload (adblocker url type)
+  "Return the load-time styles and script, and the main document's scriptlets.
+The cache is shared by host, so bind the document URL only after lookup."
   (bt:with-recursive-lock-held ((update-lock adblocker))
-    (let ((sheet (build-cosmetic adblocker url)))
-      (if (plusp (length (cdr sheet)))
-          (concatenate 'string (car sheet) (string (code-char 30)) (cdr sheet))
-          (car sheet)))))
+    (destructuring-bind (css script scriptlets) (build-cosmetic adblocker url)
+      (when (and scriptlets (eq type :subdocument))
+        (setf script (concatenate 'string (scriptlet-script scriptlets) script)))
+      (values (if script
+                  (concatenate 'string css (string (code-char 30)) script)
+                  css)
+              (when (eq type :document)
+                (scriptlet-script scriptlets (strip-fragment url)))))))
 
 (export-always 'filter-parsed-p)
 (defmethod filter-parsed-p ((adblocker adblocker) line)
@@ -1652,14 +1659,15 @@ A download failure falls back to the cached copy of that list."
     (let ((type (canonicalize-type type-name)))
       (if (blocked-p adblocker url :document-url document-url :type type)
           (values t "" "")
-          (values nil
-                  (if (member type '(:document :subdocument))
-                      (cosmetic-payload adblocker url)
-                      "")
-                  (encode-replacements
-                   (response-replacements adblocker url
-                                          :document-url document-url
-                                          :type type)))))))
+          (multiple-value-bind (cosmetic scriptlets)
+              (if (member type '(:document :subdocument))
+                  (cosmetic-payload adblocker url type)
+                  "")
+            (values nil
+                    cosmetic
+                    (encode-replacements
+                     (response-replacements adblocker url :document-url document-url :type type))
+                    scriptlets))))))
 
 (export-always '*adblocker*)
 (defvar *adblocker* nil

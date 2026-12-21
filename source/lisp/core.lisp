@@ -459,18 +459,19 @@ On Darwin this must be the process main thread."
   (finalize-cef interface))
 
 (defvar *request-decider* nil
-  "Function of (url document-url type-name). Returns blockp, a stylesheet, and
-a replacement encoding. The stylesheet is injected into document and
-subdocument loads. The replacement encoding rewrites the response body.
-NIL allows every request.")
+  "Function of (url document-url type-name). Returns blockp, the cosmetic
+payload, a replacement encoding, and an optional document-start script.
+Only replacements rewrite the response body. NIL allows every request.")
 
 (cffi:defcallback request-callback :void
     ((url :string) (document-url :string) (resource-type :string) (decision :pointer))
   (handler-case
       (if *request-decider*
-          (multiple-value-bind (blockp css replacements)
+          (multiple-value-bind (blockp css replacements script)
               (funcall *request-decider* url document-url resource-type)
             (cl-cef-request-decision-set decision (if blockp 1 0) (or css ""))
+            (when script
+              (cl-cef-request-decision-script decision script))
             (cl-cef-request-decision-replace decision (or replacements "")))
           (cl-cef-request-decision-set decision 0 ""))
     (error (condition)

@@ -35,7 +35,9 @@ A handler runs on CEF's IO thread, which is not a Lisp thread. The bridge queues
 
 =default-block= enables the engine and loads uBlock Origin's default lists in the background. The lists are cached under the XDG cache directory and refreshed every four days. =cosmetic-css= is the element-hiding stylesheet for a page; document loads inject it.
 
-Network filters (including =||=, =^=, =$domain==, party and type options, exceptions, and =$important=) and element-hiding cosmetic filters are applied. =$generichide=, =$specificelemhide=, =$elemhide=, and =$genericblock= are honored. Scriptlets, HTML filters, and modifiers that rewrite a request instead of blocking it (=csp=, =removeparam=, =rewrite=, =header=) are skipped.
+Network filters (including =||=, =^=, =$domain==, party and type options, exceptions, and =$important=) and element-hiding cosmetic filters are applied. =$generichide=, =$specificelemhide=, =$elemhide=, and =$genericblock= are honored. Modifiers that rewrite a request instead of blocking it (=csp=, =removeparam=, =rewrite=, =header=) are skipped.
+
+The =no-setTimeout-if= (=nostif=) scriptlet runs at main document creation, before inline scripts. Procedural and HTML filters run on the DOM. Neither inserts markup into the response: a script before the doctype would put the page in quirks mode. Literal =$replace= rules still rewrite the response body.
 
 * Building
 

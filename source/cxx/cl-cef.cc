@@ -87,6 +87,7 @@ struct cl_cef_response {
 struct cl_cef_request_decision {
   int block = 0;
   std::string css;
+  std::string document_script;
   // Length-prefixed needle/replacement pairs. Empty when the body passes through.
   std::string replacements;
 };
@@ -168,6 +169,27 @@ struct JsWaiter {
 
 class DevToolsObserver : public CefDevToolsMessageObserver {
  public:
+  // CEF renumbers non-increasing IDs. Count fire-and-forget calls too, or
+  // the next reply won't match its waiter.
+  int NextId() { return ++message_id_; }
+
+  // Submitting the script before Continue installs it at document creation.
+  // Waiting for the reply here would stall the navigation that delivers it.
+  void AddDocumentScript(CefRefPtr<CefBrowserHost> host, const std::string& script) {
+    auto params = CefDictionaryValue::Create();
+    params->SetString("source", script);
+    int id = NextId();
+    pending_scripts_.insert(id);
+    if (!host->ExecuteDevToolsMethod(id, "Page.addScriptToEvaluateOnNewDocument", params))
+      pending_scripts_.erase(id);
+  }
+
+  void ClearDocumentScripts(CefRefPtr<CefBrowserHost> host) {
+    for (const auto& params : document_scripts_)
+      host->ExecuteDevToolsMethod(NextId(), "Page.removeScriptToEvaluateOnNewDocument", params);
+    document_scripts_.clear();
+  }
+
   void Expect(int id, std::shared_ptr<JsWaiter> waiter) {
     std::lock_guard<std::mutex> lock(mu_);
     waiters_[id] = std::move(waiter);
@@ -201,7 +223,17 @@ class DevToolsObserver : public CefDevToolsMessageObserver {
                               bool success,
                               const void* result,
                               size_t result_size) override {
-    (void)browser;
+    if (pending_scripts_.erase(message_id)) {
+      if (success && result) {
+        // The result is the {identifier} dictionary accepted by removeScript.
+        auto value = CefParseJSON(result, result_size, JSON_PARSER_RFC);
+        if (value && value->GetType() == VTYPE_DICTIONARY)
+          document_scripts_.push_back(value->GetDictionary());
+        if (!browser->IsLoading())
+          ClearDocumentScripts(browser->GetHost());
+      }
+      return;
+    }
     std::shared_ptr<JsWaiter> waiter;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -233,6 +265,8 @@ class DevToolsObserver : public CefDevToolsMessageObserver {
 
   void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
     (void)browser;
+    pending_scripts_.clear();
+    document_scripts_.clear();
     CancelAll();
   }
 
@@ -263,6 +297,9 @@ class DevToolsObserver : public CefDevToolsMessageObserver {
     return body->GetString("type") == "undefined";
   }
 
+  int message_id_ = 0;
+  std::unordered_set<int> pending_scripts_;
+  std::vector<CefRefPtr<CefDictionaryValue>> document_scripts_;
   std::mutex mu_;
   std::unordered_map<int, std::shared_ptr<JsWaiter>> waiters_;
   IMPLEMENT_REFCOUNTING(DevToolsObserver);
@@ -376,9 +413,25 @@ struct ViewRecord {
   int cookie_policy = 0;
   int next_script_id = 1;
   int next_css_id = 1;
-  int devtools_message_id = 0;
   std::vector<UserScript> scripts;
   std::unordered_map<std::string, std::string> css;
+
+  CefRefPtr<DevToolsObserver> ObserveDevTools(CefRefPtr<CefBrowserHost> host) {
+    if (!devtools_observer) {
+      devtools_observer = new DevToolsObserver();
+      devtools_registration = host->AddDevToolsMessageObserver(devtools_observer);
+    }
+    return devtools_observer;
+  }
+
+  // Chromium suspends Page.enable during navigation. Enable it before the
+  // first request or the first page's inline scripts can run unfiltered.
+  void EnableDocumentScripts() {
+    if (!browser || destroying)
+      return;
+    auto host = browser->GetHost();
+    host->ExecuteDevToolsMethod(ObserveDevTools(host)->NextId(), "Page.enable", nullptr);
+  }
 };
 
 struct WindowRecord {
@@ -462,6 +515,7 @@ struct RequestJob {
   std::string url;
   std::string document_url;
   std::string type;
+  int view_id = 0;
   uint64_t id = 0;
   cl_cef_request_decision decision;
   std::promise<void> done;
@@ -1223,6 +1277,15 @@ void FinishRequest(const std::shared_ptr<RequestJob>& job) {
   // recorded first. A blocked request has no body to rewrite.
   if (!block)
     RememberReplacements(job->id, job->decision.replacements);
+  if (!block && job->type == "document" && !job->decision.document_script.empty()) {
+    PostUI([id = job->view_id, script = std::move(job->decision.document_script)]() {
+      auto view = FindView(id);
+      if (!view || view->destroying || !view->browser)
+        return;
+      auto host = view->browser->GetHost();
+      view->ObserveDevTools(host)->AddDocumentScript(host, script);
+    });
+  }
   // Resume the load before any further work. A throw while storing CSS must
   // not leave the request parked in OnBeforeResourceLoad.
   ResumeCallback(job->async, block);
@@ -1495,67 +1558,6 @@ class BodyReplaceFilter : public CefResponseFilter {
   bool continuation_ = false;
 
   IMPLEMENT_REFCOUNTING(BodyReplaceFilter);
-};
-
-// Runs the adblock script before any page script. OnLoadStart's
-// ExecuteJavaScript is queued and can lose that race.
-class ScriptPrefixFilter : public CefResponseFilter {
- public:
-  explicit ScriptPrefixFilter(std::string script) : script_(std::move(script)) {
-    prefix_ = "<script>";
-    for (size_t index = 0; index < script_.size(); ++index) {
-      if (script_[index] == '<' && index + 1 < script_.size() && script_[index + 1] == '/') {
-        prefix_ += "<\\/";
-        ++index;
-      } else {
-        prefix_.push_back(script_[index]);
-      }
-    }
-    prefix_ += "</script>";
-  }
-
-  bool InitFilter() override { return !prefix_.empty(); }
-
-  FilterStatus Filter(void* data_in,
-                      size_t data_in_size,
-                      size_t& data_in_read,
-                      void* data_out,
-                      size_t data_out_size,
-                      size_t& data_out_written) override {
-    if (!data_out || data_out_size == 0)
-      return RESPONSE_FILTER_ERROR;
-    data_in_read = 0;
-    data_out_written = 0;
-    if (!sent_) {
-      size_t take = std::min(prefix_.size() - prefix_sent_, data_out_size);
-      if (take > 0) {
-        std::memcpy(data_out, prefix_.data() + prefix_sent_, take);
-        prefix_sent_ += take;
-        data_out_written += take;
-      }
-      if (prefix_sent_ < prefix_.size())
-        return RESPONSE_FILTER_NEED_MORE_DATA;
-      sent_ = true;
-    }
-    size_t room = data_out_size - data_out_written;
-    size_t copy = std::min(data_in_size, room);
-    if (copy > 0 && data_in) {
-      std::memcpy(static_cast<char*>(data_out) + data_out_written, data_in, copy);
-      data_in_read = copy;
-      data_out_written += copy;
-    }
-    if (data_in_read < data_in_size)
-      return RESPONSE_FILTER_NEED_MORE_DATA;
-    return RESPONSE_FILTER_DONE;
-  }
-
- private:
-  std::string script_;
-  std::string prefix_;
-  size_t prefix_sent_ = 0;
-  bool sent_ = false;
-
-  IMPLEMENT_REFCOUNTING(ScriptPrefixFilter);
 };
 
 // Returns true when the request should be cancelled. CSS is filled for every
@@ -2116,6 +2118,8 @@ class Client : public CefClient,
       }
       return;
     }
+    if (g_request_cb.load())
+      view->EnableDocumentScripts();
     auto pending = std::move(view->pending);
     view->pending.clear();
     // These run while the view is being attached. Calling them inline re-enters
@@ -2200,10 +2204,13 @@ class Client : public CefClient,
                             bool is_loading,
                             bool can_go_back,
                             bool can_go_forward) override {
-    (void)browser;
     (void)can_go_back;
     (void)can_go_forward;
-    (void)is_loading;
+    if (!is_loading) {
+      auto view = FindView(view_id_);
+      if (view && view->devtools_observer && BrowserBelongsToView(view, browser))
+        view->devtools_observer->ClearDocumentScripts(browser->GetHost());
+    }
   }
 
   void OnLoadStart(CefRefPtr<CefBrowser> browser,
@@ -2455,6 +2462,7 @@ class Client : public CefClient,
     job->url = url;
     job->document_url = DocumentUrl(request, frame);
     job->type = type;
+    job->view_id = view_id_;
     job->id = request->GetIdentifier();
     job->async = callback;
     {
@@ -2478,17 +2486,13 @@ class Client : public CefClient,
     if (!request)
       return nullptr;
     auto replacements = ParseReplacements(ReplacementsText(request->GetIdentifier()));
+    if (replacements.empty())
+      return nullptr;
     std::string mime = response ? response->GetMimeType().ToString() : std::string();
     for (char& character : mime)
       character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-    if (!replacements.empty() && !BinaryMime(mime))
+    if (!BinaryMime(mime))
       return new BodyReplaceFilter(std::move(replacements));
-    if (request->GetResourceType() == RT_MAIN_FRAME && !BinaryMime(mime)) {
-      std::string cosmetic = CosmeticFor(request->GetURL().ToString());
-      auto split = cosmetic.find('\x1e');
-      if (split != std::string::npos && split + 1 < cosmetic.size())
-        return new ScriptPrefixFilter(cosmetic.substr(split + 1));
-    }
     return nullptr;
   }
 
@@ -3219,13 +3223,8 @@ std::string DevToolsCall(const std::shared_ptr<ViewRecord>& record,
     CefRefPtr<CefBrowserHost> host = record->browser->GetHost();
     if (!host)
       return 0;
-    if (!record->devtools_observer) {
-      record->devtools_observer = new DevToolsObserver();
-      record->devtools_registration =
-          host->AddDevToolsMessageObserver(record->devtools_observer);
-    }
-    observer = record->devtools_observer;
-    int assigned = ++record->devtools_message_id;
+    observer = record->ObserveDevTools(host);
+    int assigned = observer->NextId();
     observer->Expect(assigned, waiter);
     CefRefPtr<CefDictionaryValue> params = make_params ? make_params() : nullptr;
     host->ExecuteDevToolsMethod(assigned, method, params);
@@ -3333,7 +3332,14 @@ void cl_cef_request_decision_set(cl_cef_request_decision* decision,
     return;
   decision->block = block ? 1 : 0;
   decision->css = css ? css : "";
+  decision->document_script.clear();
   decision->replacements.clear();
+}
+
+void cl_cef_request_decision_script(cl_cef_request_decision* decision,
+                                    const char* script) {
+  if (decision)
+    decision->document_script = script ? script : "";
 }
 
 void cl_cef_request_decision_replace(cl_cef_request_decision* decision,
@@ -3345,7 +3351,15 @@ void cl_cef_request_decision_replace(cl_cef_request_decision* decision,
 
 void cl_cef_set_request_callback(cl_cef_request_callback callback) {
   g_request_stop.store(false);
-  g_request_cb.store(callback);
+  auto previous = g_request_cb.exchange(callback);
+  if (callback && !previous && g_initialized.load()) {
+    PostUI([] {
+      for (const auto& [browser_id, view_id] : g_browser_to_view) {
+        if (auto view = FindView(view_id))
+          view->EnableDocumentScripts();
+      }
+    });
+  }
   g_request_cv.notify_all();
 }
 
@@ -3366,6 +3380,7 @@ int cl_cef_request_pump(void) {
     } catch (...) {
       job->decision.block = 0;
       job->decision.css.clear();
+      job->decision.document_script.clear();
       job->decision.replacements.clear();
     }
   }
@@ -4978,16 +4993,12 @@ char* cl_cef_view_execute_javascript_sync(int id, const char* code, int* success
     if (record->destroying || !record->browser)
       return 0;
     CefRefPtr<CefBrowserHost> host = record->browser->GetHost();
-    if (!record->devtools_observer) {
-      record->devtools_observer = new DevToolsObserver();
-      record->devtools_registration = host->AddDevToolsMessageObserver(record->devtools_observer);
-    }
-    observer = record->devtools_observer;
+    observer = record->ObserveDevTools(host);
     CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
     params->SetString("expression", code ? code : "");
     params->SetBool("returnByValue", true);
     params->SetBool("awaitPromise", true);
-    int assigned = ++record->devtools_message_id;
+    int assigned = observer->NextId();
     observer->Expect(assigned, waiter);
     host->ExecuteDevToolsMethod(assigned, "Runtime.evaluate", params);
     return assigned;
@@ -5240,10 +5251,12 @@ void cl_cef_view_set_user_agent(int id, const char* user_agent) {
     if (!record)
       return;
     record->user_agent = agent;
-    WithBrowser(record, [&](CefRefPtr<CefBrowser> browser) {
+    WithBrowser(record, [record, agent](CefRefPtr<CefBrowser> browser) {
       CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
       params->SetString("userAgent", agent);
-      browser->GetHost()->ExecuteDevToolsMethod(0, "Network.setUserAgentOverride", params);
+      auto host = browser->GetHost();
+      int id = record->ObserveDevTools(host)->NextId();
+      host->ExecuteDevToolsMethod(id, "Network.setUserAgentOverride", params);
     });
   });
 }

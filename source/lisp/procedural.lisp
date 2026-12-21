@@ -2,8 +2,8 @@
 ;;;; SPDX-License-Identifier: BSD-3-Clause
 
 ;;;; Procedural cosmetic filters, HTML filters, and the no-setTimeout-if
-;;;; scriptlet. Plain CSS stays in the stylesheet. Everything else becomes
-;;;; one script injected with the document.
+;;;; scriptlet. Scriptlets run at document creation. Procedural filters
+;;;; need the DOM and can wait until the document loads.
 
 (in-package :cef)
 
@@ -246,13 +246,56 @@ NIL when SELECTOR is not +js(...)."
           (values (string-downcase (first parts)) (rest parts)))))))
 
 (defun scriptlet-statement (selector)
-  "JavaScript that installs SELECTOR's scriptlet, or NIL when it is not one.
-The official scriptlet test is no-setTimeout-if, also written nostif."
+  "Parenscript form that installs SELECTOR's scriptlet, or NIL."
   (multiple-value-bind (name arguments) (scriptlet-parts selector)
     (when (member name '("nostif" "no-settimeout-if") :test #'string=)
-      (format nil "installNostif(~a,~a);"
-              (js-string (or (first arguments) ""))
-              (js-string (or (second arguments) ""))))))
+      `(install-nostif ,(or (first arguments) "") ,(or (second arguments) "")))))
+
+(defun scriptlet-script (statements &optional url)
+  "Install STATEMENTS once. A document-start registration must match URL
+and the top frame even when the request redirects or a child frame loads."
+  (when statements
+    (ps:ps
+      ((lambda ()
+         (block nil
+           (ps:var |__ps_mv_reg|)
+           (let ((target (ps:lisp url)))
+             (when (or (ps:@ window __cl-cef-scriptlets)
+                       (and target
+                            (or (not (eql window (ps:@ window top)))
+                                (not (eql (aref (ps:chain location href (split "#")) 0) target)))))
+               (return-from nil)))
+           (defun needle-hit (source pattern)
+             (let* ((negative (ps:chain pattern (starts-with "!")))
+                    (needle (if negative (ps:chain pattern (slice 1)) pattern))
+                    (cut (ps:chain needle (last-index-of "/")))
+                    (hit ps:false))
+               (if (and (ps:chain needle (starts-with "/")) (> cut 0))
+                   (ps:try
+                    (setf hit (ps:chain (ps:new (-reg-exp (ps:chain needle (slice 1 cut))
+                                                          (ps:chain needle (slice (1+ cut)))))
+                                        (test source)))
+                    (:catch (error) nil))
+                   (setf hit (ps:chain source (includes needle))))
+               (if negative (not hit) hit)))
+           (defun delay-hit (ms pattern)
+             (let* ((negative (ps:chain pattern (starts-with "!")))
+                    (delay (if negative (ps:chain pattern (slice 1)) pattern)))
+               (or (not delay)
+                   (let ((hit (eql (-number ms) (-number delay))))
+                     (if negative (not hit) hit)))))
+           (defun install-nostif (needle delay)
+             (let ((original (ps:@ window set-timeout)))
+               (setf (ps:@ window set-timeout)
+                     (lambda (fn ms)
+                       (let ((source ""))
+                         (ps:try (setf source (ps:chain -function prototype to-string (call fn)))
+                           (:catch (error) nil))
+                         (if (and (needle-hit source needle) (delay-hit ms delay))
+                             0
+                             (ps:chain original (apply this arguments))))))))
+           (ps:lisp (cons 'progn statements))
+           (setf (ps:@ window __cl-cef-scriptlets) t)))))))
 
 (defparameter *page-script-prelude*
   "function pick(roots,sel){var out=[],relative=/^[\\s>+~]/.test(sel);for(var i=0;i<roots.length;i++){var root=roots[i];if(!root||!root.querySelectorAll)continue;var query=sel;if(relative){if(root.nodeType===9)continue;query=':scope'+sel;}try{var found=root.querySelectorAll(query);for(var j=0;j<found.length;j++)out.push(found[j]);}catch(e){}}return out;}
@@ -265,21 +308,15 @@ function minText(nodes,spec){var n=Number(spec);return nodes.filter(function(nod
 function matchCss(nodes,pseudo,decl){var cut=decl.indexOf(':');var prop=decl.slice(0,cut).trim();var value=decl.slice(cut+1).trim();return nodes.filter(function(node){return getComputedStyle(node,pseudo||undefined).getPropertyValue(prop).trim()===value;});}
 function upward(nodes,spec){var byCount=/^[0-9]+$/.test(spec);var count=byCount?Number(spec):0;var out=[];for(var i=0;i<nodes.length;i++){var node=nodes[i];if(byCount){for(var step=0;step<count&&node;step++)node=node.parentElement;if(node)out.push(node);}else{var parent=node.parentElement;while(parent&&!parent.matches(spec))parent=parent.parentElement;if(parent)out.push(parent);}}return out;}
 function xpathNodes(nodes,expr){var out=[];for(var i=0;i<nodes.length;i++){var node=nodes[i];var doc=node.nodeType===9?node:node.ownerDocument;if(!doc)continue;var snap=doc.evaluate(expr,node.nodeType===9?doc:node,null,7,null);for(var j=0;j<snap.snapshotLength;j++){var item=snap.snapshotItem(j);if(item&&item.nodeType===1)out.push(item);}}return out;}
-function needleHit(src,needle){var neg=false;if(needle.charAt(0)==='!'){neg=true;needle=needle.slice(1);}var hit=false;if(needle==='')hit=true;else if(needle.charAt(0)==='/'&&needle.lastIndexOf('/')>0){var cut=needle.lastIndexOf('/');try{hit=new RegExp(needle.slice(1,cut),needle.slice(cut+1)).test(src);}catch(e){hit=false;}}else hit=src.indexOf(needle)!==-1;return neg?!hit:hit;}
-function delayHit(ms,spec){if(!spec)return true;var neg=false;if(spec.charAt(0)==='!'){neg=true;spec=spec.slice(1);}if(spec==='')return true;var hit=Number(ms)===Number(spec);return neg?!hit:hit;}
 function relativeMatch(node,spec){spec=spec.replace(/^:scope\\s*/,'');if(!spec)return false;var op=spec.charAt(0);if(op==='+'||op==='~'||op==='>'){var rest=spec.slice(1).trim();if(op==='+'){var next=node.nextElementSibling;return !!(next&&elementMatch(next,rest));}if(op==='~'){var sib=node.nextElementSibling;while(sib){if(elementMatch(sib,rest))return true;sib=sib.nextElementSibling;}return false;}var kids=node.children;for(var i=0;i<kids.length;i++)if(elementMatch(kids[i],rest))return true;return false;}try{return node.querySelector(spec)!=null;}catch(e){return false;}}
 function elementMatch(el,sel){var has=sel.indexOf(':has(');var child=sel.indexOf('>');if(has!==-1&&(child===-1||has<child)){var head=sel.slice(0,has).trim();var arg=sel.slice(has+5,sel.lastIndexOf(')'));if(head&&!el.matches(head))return false;return relativeMatch(el,arg);}if(child!==-1){var left=sel.slice(0,child).trim();var right=sel.slice(child+1).trim();if(left){try{if(!el.matches(left))return false;}catch(e){return false;}}var kids=el.children;for(var i=0;i<kids.length;i++)if(elementMatch(kids[i],right))return true;return false;}try{return el.matches(sel);}catch(e){return false;}}
 function relativeHas(nodes,spec){return nodes.filter(function(node){return relativeMatch(node,spec);});}
-function installNostif(needle,delay){var orig=setTimeout;setTimeout=function(fn,ms){var src='';try{src=Function.prototype.toString.call(fn);}catch(e){}if(needleHit(src,needle)&&delayHit(ms,delay))return 0;return orig.apply(this,arguments);};window.setTimeout=setTimeout;}
 ")
 
-(defun wrap-page-script (immediate jobs)
-  "One page script. IMMEDIATE statements run at once. JOBS re-run as the DOM changes.
-Scriptlets run before the guard is set, so a throw cannot skip a second try."
-  (when (or immediate jobs)
-    (format nil "(function(){~a~{~a~}if(window.__clCefUbo)return;window.__clCefUbo=1;~@[~a~]})();"
+(defun wrap-page-script (jobs)
+  "Run JOBS when the DOM is ready and again as it changes."
+  (when jobs
+    (format nil "(function(){~aif(window.__clCefUbo)return;window.__clCefUbo=1;~a})();"
             *page-script-prelude*
-            immediate
-            (when jobs
-              (format nil "var DOC;var running=false;function run(){if(running||!DOC)return;running=true;try{~{~a~}}finally{running=false;}}function boot(){DOC=[document];run();if(!document.documentElement)return;new MutationObserver(run).observe(document.documentElement,{subtree:true,childList:true,attributes:true,characterData:true});}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();"
-                      jobs)))))
+            (format nil "var DOC;var running=false;function run(){if(running||!DOC)return;running=true;try{~{~a~}}finally{running=false;}}function boot(){DOC=[document];run();if(!document.documentElement)return;new MutationObserver(run).observe(document.documentElement,{subtree:true,childList:true,attributes:true,characterData:true});}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();"
+                    jobs))))
