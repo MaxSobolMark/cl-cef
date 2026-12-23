@@ -5112,30 +5112,39 @@ void* cl_cef_view_capture_screenshot(int id,
       std::condition_variable cv;
       bool done = false;
       std::string bytes;
-    } waiter;
-    auto on_preview = [](const void* jpeg, size_t jpeg_size, void* user) {
-      auto* waiting = static_cast<PreviewWaiter*>(user);
-      std::lock_guard<std::mutex> lock(waiting->mu);
-      if (jpeg && jpeg_size >= 3)
-        waiting->bytes.assign(static_cast<const char*>(jpeg), jpeg_size);
-      waiting->done = true;
-      waiting->cv.notify_one();
     };
-    browser->GetHost()->CaptureDocumentPreview(max_width, max_height, quality,
-                                               on_preview, &waiter);
+    // The reply can come after the wait below times out, and its timing is up
+    // to the renderer, so the waiter is shared rather than on this stack. The
+    // callback owns one reference; if CEF never calls it, that one leaks.
+    auto waiter = std::make_shared<PreviewWaiter>();
+    auto on_preview = [](const void* jpeg, size_t jpeg_size, void* user) {
+      std::unique_ptr<std::shared_ptr<PreviewWaiter>> owner(
+          static_cast<std::shared_ptr<PreviewWaiter>*>(user));
+      PreviewWaiter& waiting = **owner;
+      std::lock_guard<std::mutex> lock(waiting.mu);
+      if (jpeg && jpeg_size >= 3)
+        waiting.bytes.assign(static_cast<const char*>(jpeg), jpeg_size);
+      waiting.done = true;
+      waiting.cv.notify_one();
+    };
+    browser->GetHost()->CaptureDocumentPreview(
+        max_width, max_height, quality, on_preview,
+        new std::shared_ptr<PreviewWaiter>(waiter));
+    std::string bytes;
     {
-      std::unique_lock<std::mutex> lock(waiter.mu);
-      waiter.cv.wait_for(lock, std::chrono::seconds(30),
-                         [&]() { return waiter.done; });
+      std::unique_lock<std::mutex> lock(waiter->mu);
+      waiter->cv.wait_for(lock, std::chrono::seconds(30),
+                          [&]() { return waiter->done; });
+      bytes.swap(waiter->bytes);
     }
-    if (waiter.bytes.size() < 3)
+    if (bytes.size() < 3)
       return nullptr;
-    void* copy = std::malloc(waiter.bytes.size());
+    void* copy = std::malloc(bytes.size());
     if (!copy)
       return nullptr;
-    std::memcpy(copy, waiter.bytes.data(), waiter.bytes.size());
+    std::memcpy(copy, bytes.data(), bytes.size());
     if (size)
-      *size = waiter.bytes.size();
+      *size = bytes.size();
     if (success)
       *success = 1;
     return copy;
